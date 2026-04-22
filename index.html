@@ -1,0 +1,356 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getFirestore, collection, doc, addDoc, onSnapshot, 
+  updateDoc, deleteDoc, serverTimestamp 
+} from 'firebase/firestore';
+import { 
+  getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken 
+} from 'firebase/auth';
+import { 
+  AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid 
+} from 'recharts';
+import { 
+  TrendingUp, Plus, Trash2, RefreshCw, Edit3, ArrowLeft, 
+  LayoutDashboard, Landmark, Globe, Bitcoin, ChevronRight, Eye, EyeOff, AlertCircle
+} from 'lucide-react';
+
+// --- Firebase 配置 ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'asset-tracker-dca-v3';
+const apiKey = ""; // 執行環境會自動注入金鑰
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [assets, setAssets] = useState([]);
+  const [history, setHistory] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [isUpdating, setIsUpdating] = useState(false);
+  const [currentTab, setCurrentTab] = useState('home'); 
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [editItem, setEditItem] = useState(null);
+  const [fxRate, setFxRate] = useState(32.5); 
+  const [hideValues, setHideValues] = useState(false);
+  const [syncStatus, setSyncStatus] = useState(''); // 用於顯示更新狀態
+
+  const [formData, setFormData] = useState({ 
+    type: 'tw_stock', name: '', symbol: '', balance: '', quantity: '' 
+  });
+
+  // 初始化 Auth
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) { console.error("Auth Error", e); }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // 監聽數據
+  useEffect(() => {
+    if (!user) return;
+    const assetsCol = collection(db, 'artifacts', appId, 'users', user.uid, 'assets');
+    const historyCol = collection(db, 'artifacts', appId, 'users', user.uid, 'history');
+
+    const unsubAssets = onSnapshot(assetsCol, (s) => {
+      setAssets(s.docs.map(d => ({ id: d.id, ...d.data() })));
+      setLoading(false);
+    }, (err) => console.error("Firestore Assets Error", err));
+
+    const unsubHistory = onSnapshot(historyCol, (s) => {
+      const data = s.docs.map(d => ({
+        ...d.data(),
+        displayTime: d.data().timestamp?.toDate?.().toLocaleString([], {month:'2-digit', day:'2-digit'}) || '...'
+      }));
+      setHistory(data.sort((a,b) => (a.timestamp?.seconds||0) - (b.timestamp?.seconds||0)));
+    }, (err) => console.error("Firestore History Error", err));
+
+    return () => { unsubAssets(); unsubHistory(); };
+  }, [user]);
+
+  /**
+   * 強化後的 AI 更新邏輯
+   */
+  const handleSyncAll = async () => {
+    if (isUpdating || !user) return;
+    setIsUpdating(true);
+    setSyncStatus('正在獲取匯率...');
+    
+    try {
+      // 1. 獲取匯率
+      const fxQuery = "獲取目前 USD/TWD 匯率。只回傳 JSON 格式: {\"rate\": 數字}";
+      const fxRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ 
+          contents: [{ parts: [{ text: fxQuery }] }],
+          tools: [{ "google_search": {} }],
+          generationConfig: { responseMimeType: "application/json" }
+        })
+      });
+      
+      const fxData = await fxRes.json();
+      const fxText = fxData.candidates?.[0]?.content?.parts?.[0]?.text;
+      const cleanFx = JSON.parse(fxText.match(/\{.*\}/s)[0]);
+      if (cleanFx.rate) setFxRate(cleanFx.rate);
+
+      // 2. 更新各項資產價格
+      let updatedTotal = 0;
+      const currentRate = cleanFx.rate || fxRate;
+
+      for (const asset of assets) {
+        if (asset.type === 'bank') {
+          updatedTotal += (asset.balance || 0);
+          continue;
+        }
+
+        setSyncStatus(`更新 ${asset.name}...`);
+        const pQuery = `獲取股票或加密貨幣 ${asset.symbol} 的最新市價。如果是美股或幣圈請回傳 USD 價格。回傳 JSON: {"price": 數字, "currency": "TWD"|"USD"}`;
+        
+        const pRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ 
+            contents: [{ parts: [{ text: pQuery }] }],
+            tools: [{ "google_search": {} }],
+            generationConfig: { responseMimeType: "application/json" }
+          })
+        });
+
+        const pData = await pRes.json();
+        const pText = pData.candidates?.[0]?.content?.parts?.[0]?.text;
+        
+        try {
+          const priceObj = JSON.parse(pText.match(/\{.*\}/s)[0]);
+          if (priceObj.price) {
+            await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'assets', asset.id), {
+              lastPrice: priceObj.price,
+              currency: priceObj.currency || (asset.type === 'tw_stock' ? 'TWD' : 'USD'),
+              lastSync: serverTimestamp()
+            });
+            const itemVal = priceObj.price * (asset.quantity || 0) * (priceObj.currency === 'USD' ? currentRate : 1);
+            updatedTotal += itemVal;
+          }
+        } catch (e) {
+          console.warn(`跳過更新 ${asset.name}`, e);
+          // 失敗則用舊價計算總值
+          const oldRate = asset.currency === 'USD' ? currentRate : 1;
+          updatedTotal += (asset.lastPrice || 0) * (asset.quantity || 0) * oldRate;
+        }
+      }
+
+      // 3. 紀錄歷史總值
+      await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'history'), { 
+        total: updatedTotal, 
+        timestamp: serverTimestamp() 
+      });
+
+      setSyncStatus('更新完成！');
+      setTimeout(() => setSyncStatus(''), 3000);
+    } catch (e) {
+      console.error(e);
+      setSyncStatus('部分更新失敗，請檢查網路');
+      setTimeout(() => setSyncStatus(''), 3000);
+    }
+    setIsUpdating(false);
+  };
+
+  const totals = useMemo(() => {
+    const res = { total: 0, tw_stock: 0, us_stock: 0, crypto: 0, bank: 0 };
+    assets.forEach(a => {
+      const val = a.type === 'bank' ? (a.balance || 0) : ((a.lastPrice || 0) * (a.quantity || 0));
+      const twdVal = val * (a.currency === 'USD' ? fxRate : 1);
+      res.total += twdVal;
+      res[a.type] += twdVal;
+    });
+    return res;
+  }, [assets, fxRate]);
+
+  const catStyle = {
+    tw_stock: { label: '台股', icon: <TrendingUp className="text-emerald-500" />, color: 'bg-emerald-50' },
+    us_stock: { label: '美股', icon: <Globe className="text-blue-500" />, color: 'bg-blue-50' },
+    crypto: { label: '幣圈', icon: <Bitcoin className="text-amber-500" />, color: 'bg-amber-50' },
+    bank: { label: '銀行', icon: <Landmark className="text-slate-500" />, color: 'bg-slate-50' }
+  };
+
+  if (loading) return <div className="h-screen flex items-center justify-center font-black text-slate-300">系統啟動中...</div>;
+
+  return (
+    <div className="min-h-screen bg-[#f8fafc] pb-32 text-slate-900 font-sans select-none">
+      
+      {/* Header */}
+      <div className="bg-white/80 backdrop-blur-xl border-b border-slate-100 px-6 py-6 sticky top-0 z-30">
+        <div className="max-w-md mx-auto flex justify-between items-center">
+          <div className="flex items-center gap-2">
+            {currentTab !== 'home' && <button onClick={() => setCurrentTab('home')} className="p-2 -ml-2"><ArrowLeft className="w-6 h-6 text-slate-400" /></button>}
+            <h1 className="text-xl font-black">{currentTab === 'home' ? '我的資產' : catStyle[currentTab]?.label}</h1>
+          </div>
+          <div className="flex gap-2">
+            <button onClick={() => setHideValues(!hideValues)} className="p-3 bg-slate-50 rounded-2xl text-slate-400">{hideValues ? <EyeOff size={20}/> : <Eye size={20}/>}</button>
+            <button onClick={handleSyncAll} disabled={isUpdating} className="p-3 bg-slate-50 rounded-2xl text-slate-400 relative">
+              <RefreshCw size={20} className={isUpdating ? 'animate-spin text-blue-500' : ''}/>
+              {syncStatus && <span className="absolute top-14 right-0 bg-slate-800 text-white text-[10px] px-3 py-1 rounded-full whitespace-nowrap animate-bounce">{syncStatus}</span>}
+            </button>
+            <button onClick={() => setShowAddModal(true)} className="p-3 bg-blue-600 rounded-2xl text-white shadow-lg shadow-blue-100"><Plus size={20}/></button>
+          </div>
+        </div>
+      </div>
+
+      <div className="max-w-md mx-auto p-6">
+        {currentTab === 'home' ? (
+          <div className="space-y-6">
+            {/* Total Display */}
+            <div className="bg-slate-900 rounded-[2.5rem] p-10 text-white shadow-2xl relative overflow-hidden">
+              <p className="text-slate-500 text-[10px] font-black uppercase tracking-widest mb-1">估計資產淨值 (TWD)</p>
+              <h2 className="text-5xl font-black tracking-tighter truncate">
+                {hideValues ? '••••••' : `$${totals.total.toLocaleString(undefined, {maximumFractionDigits:0})}`}
+              </h2>
+              <div className="mt-8 flex justify-between items-center relative z-10">
+                <button onClick={() => setCurrentTab('trends')} className="text-xs font-bold bg-white/10 px-4 py-2 rounded-xl flex items-center gap-2"><TrendingUp size={14}/> 增長趨勢</button>
+                <span className="text-[10px] font-bold text-slate-500">匯率: {fxRate.toFixed(2)}</span>
+              </div>
+              <div className="absolute top-[-30%] right-[-10%] w-64 h-64 bg-blue-600/20 rounded-full blur-[80px]"></div>
+            </div>
+
+            {/* Grid Menu */}
+            <div className="grid grid-cols-2 gap-4">
+              {Object.entries(catStyle).map(([key, cfg]) => (
+                <button key={key} onClick={() => setCurrentTab(key)} className="bg-white border border-slate-100 p-6 rounded-[2rem] text-left hover:shadow-md transition-all active:scale-95">
+                  <div className={`w-12 h-12 rounded-2xl ${cfg.color} flex items-center justify-center mb-4`}>{cfg.icon}</div>
+                  <p className="text-slate-400 text-[10px] font-black uppercase mb-1">{cfg.label}</p>
+                  <h3 className="font-black text-lg">{hideValues ? '••••' : `$${totals[key].toLocaleString(undefined, {maximumFractionDigits:0})}`}</h3>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : currentTab === 'trends' ? (
+          <div className="bg-white rounded-[2.5rem] p-8 border border-slate-100">
+             <h3 className="font-black mb-8">定期定額累積成果</h3>
+             <div className="h-64">
+               {history.length > 0 ? (
+                 <ResponsiveContainer width="100%" height="100%">
+                   <AreaChart data={history}>
+                     <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                     <XAxis dataKey="displayTime" hide />
+                     <YAxis hide domain={['auto', 'auto']} />
+                     <Tooltip contentStyle={{borderRadius: '16px', border: 'none', boxShadow: '0 10px 20px rgba(0,0,0,0.05)'}} />
+                     <Area type="monotone" dataKey="total" stroke="#3b82f6" strokeWidth={4} fill="#3b82f6" fillOpacity={0.05} />
+                   </AreaChart>
+                 </ResponsiveContainer>
+               ) : <p className="h-full flex items-center justify-center text-slate-300 font-bold italic">尚無歷史點，請點擊同步按鈕</p>}
+             </div>
+          </div>
+        ) : (
+          /* Detailed List */
+          <div className="space-y-4">
+            {assets.filter(a => a.type === currentTab).map(a => {
+              const subtotal = a.type === 'bank' ? (a.balance || 0) : ((a.lastPrice || 0) * (a.quantity || 0));
+              const rate = a.currency === 'USD' ? fxRate : 1;
+              return (
+                <div key={a.id} className="bg-white rounded-[1.5rem] p-6 shadow-sm border border-slate-100 flex justify-between items-center">
+                  <div className="flex-1">
+                    <div className="flex items-center gap-2">
+                      <h4 className="font-black">{a.name}</h4>
+                      <span className="text-[10px] font-black bg-slate-50 text-slate-400 px-2 py-0.5 rounded uppercase">{a.symbol||'CASH'}</span>
+                    </div>
+                    <div className="flex items-center gap-2 mt-1">
+                      <span className="text-[11px] font-bold text-slate-400">
+                        {a.type === 'bank' ? `餘額: $${(a.balance||0).toLocaleString()}` : `持股: ${(a.quantity||0).toLocaleString()} | 單價: $${(a.lastPrice||0).toLocaleString()}`}
+                      </span>
+                      <button onClick={() => setEditItem(a)} className="text-blue-500 p-1"><Edit3 size={14}/></button>
+                    </div>
+                  </div>
+                  <div className="text-right ml-4">
+                    <p className="text-[10px] font-black text-slate-300 uppercase">現值(TWD)</p>
+                    <p className="font-black text-lg text-slate-800">{hideValues ? '••••' : `$${(subtotal * rate).toLocaleString(undefined, {maximumFractionDigits:0})}`}</p>
+                    <button onClick={() => { if(confirm(`確定刪除 ${a.name}？`)) deleteDoc(doc(db,'artifacts',appId,'users',user.uid,'assets',a.id)) }} className="text-slate-200 hover:text-red-400 mt-2 transition-colors"><Trash2 size={16}/></button>
+                  </div>
+                </div>
+              );
+            })}
+            {assets.filter(a => a.type === currentTab).length === 0 && (
+              <div className="py-20 text-center text-slate-300 font-bold italic">目前分類尚無資料</div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Footer Nav */}
+      <div className="fixed bottom-0 left-0 right-0 bg-white/90 backdrop-blur-xl border-t border-slate-100 p-4 safe-bottom flex justify-around z-40">
+        {['home', 'tw_stock', 'us_stock', 'crypto', 'bank'].map(t => (
+          <button key={t} onClick={() => setCurrentTab(t)} className={`flex flex-col items-center gap-1 transition-all ${currentTab === t ? 'text-blue-600 scale-110 font-bold' : 'text-slate-300'}`}>
+            <div className="w-6 h-6">{t === 'home' ? <LayoutDashboard/> : catStyle[t].icon}</div>
+            <span className="text-[10px]">{t === 'home' ? '總覽' : catStyle[t].label}</span>
+          </button>
+        ))}
+      </div>
+
+      {/* Add Modal */}
+      {showAddModal && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/40 backdrop-blur-sm p-6 overflow-y-auto">
+          <div className="w-full max-w-sm bg-white rounded-[2.5rem] p-8 animate-in zoom-in duration-200">
+            <h3 className="text-xl font-black mb-6 text-center">新增項目</h3>
+            <div className="space-y-4">
+              <div className="flex bg-slate-50 p-1 rounded-xl mb-4 overflow-x-auto no-scrollbar">
+                {Object.keys(catStyle).map(t => (
+                  <button key={t} onClick={() => setFormData({...formData, type:t})} className={`flex-1 py-2 px-3 text-[10px] font-black rounded-lg whitespace-nowrap ${formData.type === t ? 'bg-white shadow-sm text-blue-600' : 'text-slate-400'}`}>{catStyle[t].label}</button>
+                ))}
+              </div>
+              <input placeholder="名稱 (例: 台積電)" className="w-full bg-slate-50 p-4 rounded-xl font-bold outline-none border-2 border-transparent focus:border-blue-500 transition-all" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} />
+              {formData.type !== 'bank' && <input placeholder="代號 (例: 2330.TW / AAPL)" className="w-full bg-slate-50 p-4 rounded-xl font-bold outline-none uppercase border-2 border-transparent focus:border-blue-500 transition-all" value={formData.symbol} onChange={e => setFormData({...formData, symbol: e.target.value})} />}
+              <input type="number" placeholder={formData.type === 'bank' ? '存款金額' : '總持股數量'} className="w-full bg-slate-50 p-4 rounded-xl font-bold outline-none border-2 border-transparent focus:border-blue-500 transition-all" value={formData.type === 'bank' ? formData.balance : formData.quantity} onChange={e => setFormData({...formData, [formData.type === 'bank' ? 'balance' : 'quantity']: e.target.value})} />
+              
+              <div className="pt-4 space-y-3">
+                <button onClick={async () => {
+                  if(!formData.name) return;
+                  await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'assets'), {
+                    ...formData, 
+                    balance: parseFloat(formData.balance || 0), 
+                    quantity: parseFloat(formData.quantity || 0),
+                    currency: (formData.type==='us_stock'||formData.type==='crypto') ? 'USD' : 'TWD', 
+                    lastPrice: 0,
+                    createdAt: serverTimestamp()
+                  });
+                  setShowAddModal(false); 
+                  setFormData({type:'tw_stock', name:'', symbol:'', balance:'', quantity:''});
+                }} className="w-full bg-blue-600 text-white py-4 rounded-xl font-black shadow-lg active:scale-95 transition-all">確認儲存</button>
+                <button onClick={() => setShowAddModal(false)} className="w-full text-slate-300 font-bold text-sm py-2">取消</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Modal */}
+      {editItem && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/40 backdrop-blur-sm p-6">
+          <div className="w-full max-w-xs bg-white rounded-[2.5rem] p-10 animate-in zoom-in">
+            <h3 className="text-center font-black mb-2">{editItem.name}</h3>
+            <p className="text-center text-[10px] text-slate-400 font-black uppercase mb-8 tracking-widest">更新目前持倉總量</p>
+            <input type="number" step="any" autoFocus className="w-full bg-slate-50 p-6 rounded-2xl text-center text-3xl font-black text-blue-600 outline-none border-2 border-blue-100" value={editItem.type === 'bank' ? editItem.balance : editItem.quantity} onChange={e => setEditItem({...editItem, [editItem.type === 'bank' ? 'balance' : 'quantity']: e.target.value})} />
+            <div className="space-y-3 mt-6">
+              <button onClick={async () => {
+                await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'assets', editItem.id), { 
+                  balance: parseFloat(editItem.balance || 0), 
+                  quantity: parseFloat(editItem.quantity || 0) 
+                });
+                setEditItem(null);
+              }} className="w-full bg-slate-900 text-white py-4 rounded-xl font-black active:scale-95 transition-all">確認更新</button>
+              <button onClick={() => setEditItem(null)} className="w-full text-slate-300 font-bold text-sm py-2">關閉</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
